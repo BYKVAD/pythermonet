@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence, Any
+from typing import Sequence
 
 import numpy as np
 import pygfunction as gt
-from pyproj import CRS, Transformer
 
-from ..core.pipe_segment import PipeSegment, PipeSegmentParameters
 from ..core.annulus import Annulus
 from ..core.material import Material
+from ..core.pipe_segment import PipeSegment, PipeSegmentParameters
+from ._crs import aeqd_forward, classify_crs
 
 
 @dataclass
@@ -56,12 +56,18 @@ def localize_borefield_coordinates(
     `VHEField`/`pygfunction` only need relative distances between
     boreholes, in meters. Two cases:
 
-    - `crs` is already a projected (linear-unit) CRS: a plain subtraction
-      of the origin is exact and cheap — no reprojection needed.
+    - `crs` is already a projected (linear-unit) CRS in meters: a plain
+      subtraction of the origin is exact and cheap — no reprojection
+      needed.
     - `crs` is geographic (angular-unit, e.g. WGS84 lon/lat): coordinates
-      are reprojected through a local azimuthal-equidistant (AEQD)
-      projection centered at `origin`, which gives correct local meters
-      with negligible distortion at borefield scale (tens-hundreds of m).
+      are projected onto a local azimuthal-equidistant (AEQD) frame
+      centered at `origin` on the CRS's ellipsoid, which gives local
+      meters with negligible distortion at borefield scale (tens-hundreds
+      of m).
+
+    Implemented without ``pyproj`` so it is safe to call from background
+    threads inside host applications that load their own PROJ library
+    (such as QGIS Processing tasks in QThermonet).
 
     Parameters
     ----------
@@ -70,7 +76,7 @@ def localize_borefield_coordinates(
         `pythermonet.input.read_borefield_coordinates_tsv`.
     origin : tuple of (float, float) or None
         Point to center the local frame on, in the same CRS as
-        `borefield_input` (i.e. (x, y) if projected, (lon, lat) if
+        `borefield_input` (i.e. `(x, y)` if projected, `(lon, lat)` if
         geographic). Defaults to the first borehole's position.
 
     Returns
@@ -80,40 +86,64 @@ def localize_borefield_coordinates(
         each row is `[x, y]` or `[x, y, z]`, matching whether
         `borefield_input.z` is set.
 
-    """
-    crs = CRS.from_user_input(borefield_input.crs)
-    origin_a, origin_b = (
-        origin
-        if origin is not None
-        else (float(borefield_input.x[0]), float(borefield_input.y[0]))
-    )
+    Raises
+    ------
+    ValueError
+        If `borefield_input.crs` is unknown/unsupported or is a projected
+        CRS whose horizontal unit is not meters, if `borefield_input`
+        coordinate arrays do not share the same 1D length, or if there are
+        no boreholes when `origin` is None.
 
-    if crs.is_geographic:
-        ellipsoid = crs.ellipsoid
-        local_crs = CRS.from_proj4(
-            f"+proj=aeqd +lat_0={origin_b} +lon_0={origin_a} "
-            f"+a={ellipsoid.semi_major_metre} +rf={ellipsoid.inverse_flattening} "
-            "+units=m +no_defs"
+    """
+    crs_info = classify_crs(borefield_input.crs)
+
+    x = np.asarray(borefield_input.x, dtype=float)
+    y = np.asarray(borefield_input.y, dtype=float)
+    if x.ndim != 1 or y.ndim != 1 or len(x) != len(y):
+        raise ValueError(
+            "borefield_input.x and borefield_input.y must share the same 1D length."
         )
-        transformer = Transformer.from_crs(crs, local_crs, always_xy=True)
-        local_x, local_y = transformer.transform(borefield_input.x, borefield_input.y)
+
+    z: np.ndarray | None = None
+    if borefield_input.z is not None:
+        z = np.asarray(borefield_input.z, dtype=float)
+        if z.ndim != 1 or len(z) != len(x):
+            raise ValueError(
+                "borefield_input.z must share the same 1D length as x and y."
+            )
+
+    if origin is None:
+        if len(x) == 0:
+            raise ValueError(
+                "borefield_input must contain at least one borehole "
+                "when origin is None."
+            )
+        origin_a, origin_b = float(x[0]), float(y[0])
     else:
-        axis_unit = crs.axis_info[0].unit_name
-        if axis_unit not in ("metre", "meter"):
+        origin_a, origin_b = float(origin[0]), float(origin[1])
+
+    if crs_info.is_geographic:
+        local_x, local_y = aeqd_forward(
+            lon_deg=[float(v) for v in x],
+            lat_deg=[float(v) for v in y],
+            origin_lon_deg=origin_a,
+            origin_lat_deg=origin_b,
+            semi_major_metre=crs_info.semi_major_metre,
+            inverse_flattening=crs_info.inverse_flattening,
+        )
+    else:
+        if crs_info.unit_name not in ("metre", "meter"):
             raise ValueError(
                 f"{borefield_input.crs} is a projected CRS with unit "
-                f"'{axis_unit}', not meters — cannot localize."
+                f"'{crs_info.unit_name}', not meters — cannot localize."
             )
-        local_x = borefield_input.x - origin_a
-        local_y = borefield_input.y - origin_b
+        local_x = [float(v) for v in (x - origin_a)]
+        local_y = [float(v) for v in (y - origin_b)]
 
-    if borefield_input.z is None:
-        return [[float(x), float(y)] for x, y in zip(local_x, local_y)]
+    if z is None:
+        return [[lx, ly] for lx, ly in zip(local_x, local_y)]
 
-    return [
-        [float(x), float(y), float(z)]
-        for x, y, z in zip(local_x, local_y, borefield_input.z)
-    ]
+    return [[lx, ly, float(lz)] for lx, ly, lz in zip(local_x, local_y, z)]
 
 
 @dataclass(frozen=True, slots=True)
